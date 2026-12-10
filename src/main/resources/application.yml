@@ -1,0 +1,31 @@
+server:
+  port: 8081
+spring:
+  application:
+    name: hmdp
+  # Spring Boot 根据 JDBC URL 自动选择 Connector/J 驱动。
+  datasource:
+    url: jdbc:mysql://127.0.0.1:3306/hmdp?serverTimezone=UTC
+    username: root
+    # 本机开发密码可通过 MYSQL_PASSWORD 覆盖。
+    password: ${MYSQL_PASSWORD:123456}
+  # Spring Boot 4 从 spring.data.redis 读取配置，默认连接本机 Memurai。
+  data:
+    redis:
+      host: 127.0.0.1
+      port: 6379
+      # 本机 Memurai 已启用认证，启动时通过 REDIS_PASSWORD 提供密码。
+      password: ${REDIS_PASSWORD:}
+      lettuce:
+        pool:
+          max-active: 10
+          max-idle: 10
+          min-idle: 1
+          time-between-eviction-runs: 10s
+  jackson:
+    default-property-inclusion: non_null # JSON 序列化时忽略 null 字段
+mybatis-plus:
+  type-aliases-package: com.hmdp.entity # 别名扫描包
+logging:
+  level:
+    com.hmdp: debug

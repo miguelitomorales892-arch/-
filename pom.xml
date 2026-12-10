@@ -67,6 +67,12 @@
             <artifactId>hutool-core</artifactId>
             <version>5.8.48</version>
         </dependency>
+
+        <dependency>
+            <groupId>cn.hutool</groupId>
+            <artifactId>hutool-json</artifactId>
+            <version>5.8.48</version>
+        </dependency>
     </dependencies>
 
     <build>

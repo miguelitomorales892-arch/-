@@ -1,23 +1,27 @@
 package com.hmdp.service.impl;
 
-import cn.hutool.json.JSONObject;
 import cn.hutool.json.JSONUtil;
 import com.hmdp.entity.Shop;
 import com.hmdp.mapper.ShopMapper;
+import com.hmdp.utils.CacheClient;
 import com.hmdp.utils.RedisData;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.ValueOperations;
 import org.springframework.test.util.ReflectionTestUtils;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.json.JsonMapper;
 
+import java.time.Duration;
 import java.time.LocalDateTime;
+import java.util.List;
 import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
@@ -30,59 +34,56 @@ import static org.mockito.Mockito.when;
 class ShopServiceImplTest {
     private static final long SHOP_ID = 1L;
     private static final String CACHE_KEY = "cache:shop:1";
-    private static final String LOCK_KEY = "lock:shop:1";
-    private static final String SHOP_JSON = "{\"id\":1,\"name\":\"火锅店\"}";
+    private static final String LOCK_KEY = "lock:cache:" + CACHE_KEY;
 
+    private final JsonMapper jsonMapper = JsonMapper.builder().build();
     private final ShopMapper mapper = mock(ShopMapper.class);
     private final StringRedisTemplate redis = mock(StringRedisTemplate.class);
     @SuppressWarnings("unchecked")
     private final ValueOperations<String, String> values = mock(ValueOperations.class);
-    private final ShopServiceImpl service = new ShopServiceImpl();
+    private final CacheClient cacheClient = new CacheClient(redis, jsonMapper);
+    private final ShopServiceImpl service = new ShopServiceImpl(cacheClient, redis);
 
     @BeforeEach
     void setUp() {
         when(redis.opsForValue()).thenReturn(values);
-        when(values.setIfAbsent(eq(LOCK_KEY), anyString(), anyLong(), any(TimeUnit.class)))
-                .thenReturn(true);
+        when(values.setIfAbsent(eq(LOCK_KEY), anyString(), any(Duration.class))).thenReturn(true);
         ReflectionTestUtils.setField(service, "baseMapper", mapper);
-        ReflectionTestUtils.setField(service, "stringRedisTemplate", redis);
     }
 
-    @Test
-    void cachesShopDetailsForThirtyMinutesOnCacheMiss() {
-        Shop shop = new Shop().setId(SHOP_ID).setName("火锅店");
-        when(mapper.selectById(SHOP_ID)).thenReturn(shop);
-
-        assertThat(service.queryWithMutex(SHOP_ID)).isEqualTo(shop);
-        verify(values).set(eq(CACHE_KEY), anyString(), eq(30L), eq(TimeUnit.MINUTES));
+    @AfterEach
+    void stopBackgroundWorkers() {
+        ReflectionTestUtils.invokeMethod(cacheClient, "shutdown");
     }
 
     @Test
     void leavesLockAloneWhenRetryHitsCacheAfterFailedAcquisition() {
-        when(values.get(CACHE_KEY)).thenReturn(null, SHOP_JSON);
-        when(values.setIfAbsent(eq(LOCK_KEY), anyString(), anyLong(), any(TimeUnit.class)))
-                .thenReturn(false);
+        Shop shop = new Shop().setId(SHOP_ID).setName("火锅店");
+        when(values.get(CACHE_KEY)).thenReturn(null, oldLogicalCache(shop));
+        when(values.setIfAbsent(eq(LOCK_KEY), anyString(), any(Duration.class))).thenReturn(false);
 
-        assertThat(service.queryWithMutex(SHOP_ID)).isEqualTo(new Shop().setId(SHOP_ID).setName("火锅店"));
-        verify(redis, never()).delete(LOCK_KEY);
+        assertThat(service.queryById(SHOP_ID).getData()).isEqualTo(shop);
+        verifyNoInteractions(mapper);
+        verify(redis, never()).execute(any(), eq(List.of(LOCK_KEY)), anyString());
     }
 
     @Test
     void usesShopCachedBeforeLockAcquisitionWithoutQueryingDatabase() {
-        when(values.get(CACHE_KEY)).thenReturn(null, SHOP_JSON);
+        Shop shop = new Shop().setId(SHOP_ID).setName("火锅店");
+        when(values.get(CACHE_KEY)).thenReturn(null, oldLogicalCache(shop));
 
-        assertThat(service.queryWithMutex(SHOP_ID)).isEqualTo(new Shop().setId(SHOP_ID).setName("火锅店"));
+        assertThat(service.queryById(SHOP_ID).getData()).isEqualTo(shop);
         verifyNoInteractions(mapper);
-        verify(redis).delete(LOCK_KEY);
+        verify(redis).execute(any(), eq(List.of(LOCK_KEY)), anyString());
     }
 
     @Test
     void usesMissingShopMarkerFoundAfterLockAcquisitionWithoutQueryingDatabase() {
         when(values.get(CACHE_KEY)).thenReturn(null, "");
 
-        assertThat(service.queryWithMutex(SHOP_ID)).isNull();
+        assertThat(service.queryById(SHOP_ID).getSuccess()).isFalse();
         verifyNoInteractions(mapper);
-        verify(redis).delete(LOCK_KEY);
+        verify(redis).execute(any(), eq(List.of(LOCK_KEY)), anyString());
     }
 
     @Test
@@ -94,19 +95,18 @@ class ShopServiceImplTest {
 
         ArgumentCaptor<String> written = ArgumentCaptor.forClass(String.class);
         verify(values).set(eq(CACHE_KEY), written.capture());
-        RedisData cached = JSONUtil.toBean(written.getValue(), RedisData.class);
-        assertThat(cached.getExpireTime()).isAfter(LocalDateTime.now());
-        assertThat(JSONUtil.toBean((JSONObject) cached.getData(), Shop.class)).isEqualTo(shop);
-        verify(redis).delete(LOCK_KEY);
+        JsonNode cached = jsonMapper.readTree(written.getValue());
+        LocalDateTime now = LocalDateTime.now();
+        assertThat(jsonMapper.treeToValue(cached.get("expireTime"), LocalDateTime.class))
+                .isBetween(now, now.plusSeconds(20));
+        assertThat(jsonMapper.treeToValue(cached.get("data"), Shop.class)).isEqualTo(shop);
+        verify(redis).execute(any(), eq(List.of(LOCK_KEY)), anyString());
     }
 
     @Test
     void readsUnexpiredLogicalCacheFromTheShopQuery() {
         Shop shop = new Shop().setId(SHOP_ID).setName("火锅店");
-        RedisData cached = new RedisData();
-        cached.setData(shop);
-        cached.setExpireTime(LocalDateTime.now().plusMinutes(1));
-        when(values.get(CACHE_KEY)).thenReturn(JSONUtil.toJsonStr(cached));
+        when(values.get(CACHE_KEY)).thenReturn(oldLogicalCache(shop));
 
         assertThat(service.queryById(SHOP_ID).getData()).isEqualTo(shop);
         verifyNoInteractions(mapper);
@@ -114,18 +114,21 @@ class ShopServiceImplTest {
 
     @Test
     void returnsTheLegacyShopThenReplacesItWithLogicalCache() {
+        Shop oldShop = new Shop().setId(SHOP_ID).setName("火锅店")
+                .setCreateTime(LocalDateTime.of(2021, 12, 22, 10, 0));
         Shop latestShop = new Shop().setId(SHOP_ID).setName("火锅店新店名");
-        when(values.get(CACHE_KEY)).thenReturn(SHOP_JSON);
+        when(values.get(CACHE_KEY)).thenReturn(JSONUtil.toJsonStr(oldShop));
         when(mapper.selectById(SHOP_ID)).thenReturn(latestShop);
 
-        assertThat(service.queryById(SHOP_ID).getData()).isEqualTo(new Shop().setId(SHOP_ID).setName("火锅店"));
+        assertThat(service.queryById(SHOP_ID).getData()).isEqualTo(oldShop);
 
         ArgumentCaptor<String> written = ArgumentCaptor.forClass(String.class);
         verify(values, timeout(2000)).set(eq(CACHE_KEY), written.capture());
-        RedisData cached = JSONUtil.toBean(written.getValue(), RedisData.class);
-        assertThat(cached.getExpireTime()).isAfter(LocalDateTime.now());
-        assertThat(JSONUtil.toBean((JSONObject) cached.getData(), Shop.class)).isEqualTo(latestShop);
-        verify(redis, timeout(2000)).delete(LOCK_KEY);
+        JsonNode cached = jsonMapper.readTree(written.getValue());
+        assertThat(jsonMapper.treeToValue(cached.get("expireTime"), LocalDateTime.class))
+                .isAfter(LocalDateTime.now());
+        assertThat(jsonMapper.treeToValue(cached.get("data"), Shop.class)).isEqualTo(latestShop);
+        verify(redis, timeout(2000)).execute(any(), eq(List.of(LOCK_KEY)), anyString());
     }
 
     @Test
@@ -133,6 +136,13 @@ class ShopServiceImplTest {
         assertThat(service.queryById(SHOP_ID).getSuccess()).isFalse();
 
         verify(values).set(CACHE_KEY, "", 2L, TimeUnit.MINUTES);
-        verify(redis).delete(LOCK_KEY);
+        verify(redis).execute(any(), eq(List.of(LOCK_KEY)), anyString());
+    }
+
+    private String oldLogicalCache(Shop shop) {
+        RedisData cached = new RedisData();
+        cached.setData(shop);
+        cached.setExpireTime(LocalDateTime.now().plusMinutes(1));
+        return JSONUtil.toJsonStr(cached);
     }
 }

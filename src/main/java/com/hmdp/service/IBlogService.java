@@ -34,4 +34,11 @@ public interface IBlogService extends IService<Blog> {
      * @return
      */
     Result likeBlog(Long id);
+
+    /**
+     * 查询blog点赞人数
+     * @param id
+     * @return
+     */
+    Result queryBlogLikes(Long id);
 }
